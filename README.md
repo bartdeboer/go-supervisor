@@ -22,10 +22,19 @@ Reload semantics are deliberately fail-safe:
 - a missing config is treated as an empty config and stops configured services,
 - a malformed config is ignored and the current services keep running.
 
-During reload, replacing a changed service waits for the old process group to
-stop before starting the new one. That keeps replacement simple and avoids
-double-running a service, but it also means a large reload can briefly delay
-handling another signal.
+Reload stops changed and removed services before starting new ones. Unchanged
+services keep their restart deadlines. Each stop allows the configured grace
+period for TERM (default 5 seconds), then up to one second after KILL. These
+waits are sequential and can delay signal handling. If a stop cannot be
+confirmed, the daemon logs the incomplete reload and skips the launch phase.
+It does not undo completed stops. Resolve the remaining group and reload again.
+
+Use foreground services that keep their workers in the original process group.
+Detached descendants are outside this contract. After reaping the leader,
+the daemon will only signal remaining workers through a group-capable pidfd
+(Linux 6.9+ on supported architectures, subject to syscall policy). Without
+that support it can still observe group exit, but will not risk signalling
+a recycled group number. A policy restart also waits for the old group to stop.
 
 ## Config path
 

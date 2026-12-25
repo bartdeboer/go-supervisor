@@ -81,16 +81,18 @@ type daemon struct {
 	configPath string
 	services   map[string]*serviceState
 	byPID      map[int]*serviceState
-	restarts   chan string
 	stopping   bool
 }
 
 type serviceState struct {
 	spec            supervisor.Service
-	pid             int
+	pid             int // unreaped leader
+	pgid            int
+	groupFD         int
 	desiredStop     bool
 	startedAt       time.Time
 	restartFailures int
+	restartAt       time.Time
 }
 
 func runDaemon(configPath string, cfg supervisor.Config) {
@@ -98,13 +100,13 @@ func runDaemon(configPath string, cfg supervisor.Config) {
 		configPath: configPath,
 		services:   map[string]*serviceState{},
 		byPID:      map[int]*serviceState{},
-		restarts:   make(chan string, supervisor.MaxServices),
 	}
-	d.applyConfig(cfg)
-
 	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGHUP, syscall.SIGCHLD)
+	d.applyConfig(cfg)
+	d.reapExitedChildren()
 	for {
+		next, due := d.nextRestart()
 		select {
 		case sig := <-signals:
 			switch sig {
@@ -121,8 +123,9 @@ func runDaemon(configPath string, cfg supervisor.Config) {
 				d.shutdown()
 				return
 			}
-		case name := <-d.restarts:
-			d.startIfCurrent(name)
+		case <-due:
+			next.restartAt = time.Time{}
+			d.startState(next)
 		}
 	}
 }
@@ -133,21 +136,22 @@ func (d *daemon) applyConfig(cfg supervisor.Config) {
 		desired[svc.Name] = svc
 	}
 
+	allStopped := true
 	for name, state := range d.services {
 		svc, keep := desired[name]
-		if !keep {
-			warn("stopping removed service: " + name)
-			d.stopState(state)
-			delete(d.services, name)
+		if keep && !state.desiredStop && sameService(state.spec, svc) {
 			continue
 		}
-		if sameService(state.spec, svc) {
+		warn("stopping changed or removed service: " + name)
+		if !d.stopServices([]*serviceState{state}, stopTimeout(state.spec)) {
+			allStopped = false
 			continue
 		}
-		warn("restarting changed service: " + name)
-		d.stopState(state)
-		d.waitStateStopped(state, stopTimeout(state.spec))
 		delete(d.services, name)
+	}
+	if !allStopped {
+		warn("reload incomplete; retry after remaining groups stop")
+		return
 	}
 
 	for _, svc := range cfg.Services {
@@ -160,21 +164,15 @@ func (d *daemon) applyConfig(cfg supervisor.Config) {
 	}
 }
 
-func (d *daemon) startIfCurrent(name string) {
-	if d.stopping {
-		return
-	}
-	state := d.services[name]
-	if state == nil || state.pid != 0 {
-		return
-	}
-	d.startState(state)
-}
-
 func (d *daemon) startState(state *serviceState) {
 	if d.stopping || len(state.spec.Argv) == 0 {
 		return
 	}
+	// A failed leader can leave workers behind even on a policy restart.
+	if !state.releaseIfStopped() && !d.stopServices([]*serviceState{state}, stopTimeout(state.spec)) {
+		return
+	}
+	state.desiredStop = false
 	cmd := exec.Command(state.spec.Argv[0], state.spec.Argv[1:]...)
 	cmd.Dir = state.spec.Cwd
 	cmd.Env = mergeEnv(os.Environ(), state.spec.Env)
@@ -189,41 +187,14 @@ func (d *daemon) startState(state *serviceState) {
 		return
 	}
 	state.pid = cmd.Process.Pid
-	state.desiredStop = false
+	state.pgid = state.pid
+	state.groupFD = openGroup(state.pid)
 	state.startedAt = time.Now()
 	d.byPID[state.pid] = state
 	warn("started service " + state.spec.Name + " pid=" + strconv.Itoa(state.pid))
 	if err := cmd.Process.Release(); err != nil {
 		warn("release failed for " + state.spec.Name + ": " + err.Error())
 	}
-}
-
-func (d *daemon) stopState(state *serviceState) {
-	if state == nil || state.pid == 0 || state.desiredStop {
-		return
-	}
-	state.desiredStop = true
-	if err := signalProcessGroup(state.pid, syscall.SIGTERM); err != nil {
-		warn("term failed for " + state.spec.Name + ": " + err.Error())
-	}
-}
-
-func (d *daemon) killState(state *serviceState) {
-	if state == nil || state.pid == 0 {
-		return
-	}
-	if err := signalProcessGroup(state.pid, syscall.SIGKILL); err != nil {
-		warn("kill failed for " + state.spec.Name + ": " + err.Error())
-	}
-}
-
-func signalProcessGroup(pid int, sig syscall.Signal) error {
-	if err := syscall.Kill(-pid, sig); err == nil {
-		return nil
-	} else if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return syscall.Kill(pid, sig)
 }
 
 func (d *daemon) reapExitedChildren() {
@@ -253,6 +224,7 @@ func (d *daemon) reapPID(pid int, status syscall.WaitStatus) {
 		return
 	}
 	state.pid = 0
+	state.releaseIfStopped() // Release the group handle if the leader was the last member.
 	warn("service " + state.spec.Name + " exited status=" + exitStatusText(status))
 	if state.desiredStop || d.stopping || d.services[state.spec.Name] != state {
 		return
@@ -284,14 +256,22 @@ func (d *daemon) scheduleRestart(state *serviceState) {
 	}
 	delay := restartBackoff(state.restartFailures)
 	warn("scheduling restart for " + state.spec.Name + " in " + delay.String())
-	name := state.spec.Name
-	time.AfterFunc(delay, func() {
-		select {
-		case d.restarts <- name:
-		default:
-			warn("restart queue full; dropping restart for " + name)
+	state.restartAt = time.Now().Add(delay)
+}
+
+// The event loop owns the deadlines. Removing a state cancels its restart;
+// a slow reload can delay a deadline but never discard it.
+func (d *daemon) nextRestart() (*serviceState, <-chan time.Time) {
+	var next *serviceState
+	for _, state := range d.services {
+		if !state.restartAt.IsZero() && (next == nil || state.restartAt.Before(next.restartAt)) {
+			next = state
 		}
-	})
+	}
+	if next == nil {
+		return nil, nil
+	}
+	return next, time.After(time.Until(next.restartAt))
 }
 
 func restartBackoff(failures int) time.Duration {
@@ -361,69 +341,94 @@ func envKey(entry string) (string, bool) {
 
 func (d *daemon) shutdown() {
 	d.stopping = true
-	for _, state := range d.runningStates() {
-		d.stopState(state)
-	}
-	deadline := time.Now().Add(d.maxStopTimeout())
-	for len(d.byPID) > 0 && time.Now().Before(deadline) {
-		d.reapExitedChildren()
-		if len(d.byPID) == 0 {
-			break
+	var states []*serviceState
+	timeout := defaultStopTimeout
+	for _, state := range d.services {
+		if !state.releaseIfStopped() {
+			states = append(states, state)
+			timeout = max(timeout, stopTimeout(state.spec))
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	for _, state := range d.runningStates() {
-		d.killState(state)
-	}
-	killDeadline := time.Now().Add(time.Second)
-	for len(d.byPID) > 0 && time.Now().Before(killDeadline) {
-		d.reapExitedChildren()
-		if len(d.byPID) == 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	d.reapExitedChildren()
+	d.stopServices(states, timeout)
 }
 
-func (d *daemon) waitStateStopped(state *serviceState, timeout time.Duration) {
+func (d *daemon) stopServices(states []*serviceState, timeout time.Duration) bool {
+	for _, state := range states {
+		state.desiredStop = true
+		state.restartAt = time.Time{}
+		state.signalGroup(syscall.SIGTERM)
+	}
+	if d.waitStopped(states, timeout) {
+		return true
+	}
+	for _, state := range states {
+		state.signalGroup(syscall.SIGKILL)
+	}
+	if d.waitStopped(states, time.Second) {
+		return true
+	}
+	for _, state := range states {
+		if !state.releaseIfStopped() {
+			warn("could not confirm group stopped: " + state.spec.Name)
+		}
+	}
+	return false
+}
+
+func (d *daemon) waitStopped(states []*serviceState, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	for state.pid != 0 && time.Now().Before(deadline) {
+	for {
 		d.reapExitedChildren()
-		if state.pid == 0 {
-			return
+		done := true
+		for _, state := range states {
+			if !state.releaseIfStopped() {
+				done = false
+			}
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if state.pid != 0 {
-		d.killState(state)
-	}
-	killDeadline := time.Now().Add(time.Second)
-	for state.pid != 0 && time.Now().Before(killDeadline) {
-		d.reapExitedChildren()
-		if state.pid == 0 {
-			return
+		if done || !time.Now().Before(deadline) {
+			return done
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
 
-func (d *daemon) runningStates() []*serviceState {
-	out := make([]*serviceState, 0, len(d.byPID))
-	for _, state := range d.byPID {
-		out = append(out, state)
+// Numeric group signals are safe only while we still own the unreaped
+// leader. After wait4 the number can be recycled; never signal it again.
+func (s *serviceState) signalGroup(sig syscall.Signal) {
+	if s.releaseIfStopped() {
+		return
 	}
-	return out
+	var err error
+	if s.pid != 0 {
+		err = syscall.Kill(-s.pid, sig)
+	} else if s.groupFD >= 0 {
+		err = signalGroupFD(s.groupFD, sig)
+	} else {
+		err = syscall.ENOSYS
+	}
+	if err != nil && err != syscall.ESRCH {
+		warn(sig.String() + " failed for " + s.spec.Name + ": " + err.Error())
+	}
 }
 
-func (d *daemon) maxStopTimeout() time.Duration {
-	max := defaultStopTimeout
-	for _, state := range d.runningStates() {
-		if timeout := stopTimeout(state.spec); timeout > max {
-			max = timeout
-		}
+func (s *serviceState) releaseIfStopped() bool {
+	if s.pid != 0 {
+		return false
 	}
-	return max
+	if s.pgid == 0 {
+		return true
+	}
+	// A zero signal only probes for absence. A reused ID can delay
+	// launch, but cannot cause us to send TERM or KILL to a new group.
+	if syscall.Kill(-s.pgid, 0) != syscall.ESRCH {
+		return false
+	}
+	if s.groupFD >= 0 {
+		syscall.Close(s.groupFD)
+	}
+	s.pgid = 0
+	s.groupFD = -1
+	return true
 }
 
 func stopTimeout(svc supervisor.Service) time.Duration {
